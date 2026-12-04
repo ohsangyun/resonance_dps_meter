@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import base64
 import collections
 import ctypes
@@ -160,6 +161,7 @@ HISTORY_LIMIT = 1024
 HISTORY_FORMAT = struct.Struct("<qqiiiiii")
 CREDIT_FRAMES = 12
 CREDIT_NODES = 20000
+FRAME_GAP_TICKS = 120
 MID_BATTLE_FRAMES = 600
 STATE_FIGHTING = 4
 ALLY_TEAM = 1
@@ -1169,31 +1171,36 @@ class EffectBook:
         if not u:
             return []
         n = u.get("n") or {}
+        if who:
+            s = (u.get("s") or {}).get(str(who))
+            if s is not None:
+                return [s]
         cands = list(n.get(str(buff_id)) or [])
         if not cands:
-            return []
+            c = (u.get("c") or {}).get(str(credit[1])) if credit and credit[0] == "own" else None
+            return [c] if c is not None else []
         src = n.get(str(source)) if source and source != role else None
         if src:
             cands = [c for c in cands if c in src] or cands
-        if who:
-            s = (u.get("s") or {}).get(str(who))
-            if s is not None and s in cands:
-                cands = [s]
-        if len(cands) > 1 and credit:
-            kind, card = credit
-            feats = u.get("f") or []
-            if kind == "own":
-                c = (u.get("c") or {}).get(str(card))
-                if c in cands:
-                    cands = [c]
-                elif c is not None:
-                    cands = [x for x in cands if feats[x][0] == "소환물" and feats[x][4] == c] or cands
-            elif kind == "other":
-                cands = [c for c in cands if c in ((u.get("t") or {}).get(str(buff_id)) or ())] or cands
-            elif kind == "none":
-                cands = [c for c in cands if feats[c][0] != "카드"] or cands
         feats = u.get("f") or []
-        return sorted(cands, key=lambda c: (self.PREFER.get(feats[c][0], 9), feats[c][1], c))
+        cands = sorted(cands, key=lambda c: (self.PREFER.get(feats[c][0], 9), feats[c][1], c))
+        return self.by_credit(role, cands, buff_id, credit) if credit else cands
+
+    def by_credit(self, role, cands, buff_id, credit, strict=False):
+        u = self.units.get(str(role)) or {}
+        feats = u.get("f") or []
+        kind, card = credit
+        if kind == "own":
+            c = (u.get("c") or {}).get(str(card))
+            summons = [x for x in cands if feats[x][0] == "소환물" and feats[x][4] == c]
+            if c in cands or (not strict and c is not None and not summons and all(feats[x][0] in ("카드", "일반 공격") for x in cands)):
+                return [c]
+            return summons or cands
+        if kind == "other":
+            return [c for c in cands if c in ((u.get("t") or {}).get(str(buff_id)) or ())] or cands
+        if kind == "none":
+            return [c for c in cands if feats[c][0] != "카드"] or cands
+        return cands
 
     def feature_name(self, role, index):
         f = ((self.units.get(str(role)) or {}).get("f") or [])[index]
@@ -1210,112 +1217,144 @@ class EffectBook:
             return f"{name or kind} ({link} 연계)", kind
         return name or kind, kind
 
+    def feature_label(self, role, index, summon_card=0):
+        name, kind = self.feature_name(role, index)
+        if kind == "소환물":
+            u = self.units.get(str(role)) or {}
+            card = u.get("c", {}).get(str(summon_card)) if summon_card else None
+            parent = card if card is not None else u["f"][index][4]
+            if parent is not None and parent >= 0:
+                name = f"{name[:-len(' (소환물)')]} ({self.feature_name(role, parent)[0]} 소환물)"
+        return name, kind
+
     def label(self, role, role_name, buff_id, source, who, credit, team_roles=None, summon_card=0):
         kw = self.kw.get(str(buff_id))
         if kw:
             name, kind = kw
             suffix = {"dot": " (지속 피해)", "zone": " (장판)"}.get(kind, "")
-            return (f"{name}{suffix}" if name else f"{role_name} 지속 피해"), "키워드", "exact"
+            return (f"{name}{suffix}" if name else f"{role_name} 지속 피해"), "키워드", "exact", None
         cands = self.candidates(role, buff_id, source, who, credit)
         if len(cands) == 1:
-            name, kind = self.feature_name(role, cands[0])
-            if kind == "소환물" and summon_card:
-                card = (self.units.get(str(role)) or {}).get("c", {}).get(str(summon_card))
-                if card is not None:
-                    name = f"{name[:-len(' (소환물)')]} ({self.feature_name(role, card)[0]} 소환물)" if name.endswith(" (소환물)") else name
-            return name, kind, "exact"
+            return (*self.feature_label(role, cands[0], summon_card), "exact", cands[0])
         if cands:
             names = list(dict.fromkeys(self.feature_name(role, c)[0] for c in cands))
-            return " / ".join(names), self.feature_name(role, cands[0])[1], "multi"
+            return " / ".join(names), self.feature_name(role, cands[0])[1], "multi", None
         if str(buff_id) in self.eq:
-            return f"{self.eq[str(buff_id)]} (장비)", "장비", "exact"
+            return f"{self.eq[str(buff_id)]} (장비)", "장비", "exact", None
         for other, other_name in (team_roles or {}).items():
             if other != role:
                 got = self.candidates(other, buff_id, source, None, None)
                 if got:
                     name, kind = self.feature_name(other, got[0])
-                    return f"{name} ({other_name} 연계)", kind, "data"
-        return f"효과 {buff_id}", "기타", "data"
+                    return f"{name} ({other_name} 연계)", kind, "data", None
+        return f"효과 {buff_id}", "기타", "data", None
 
 
 TRACE_WINDOW = 600
 TRACE_NEAR = 180
+ACT_NORMAL = -2
+ACT_SKILL = -3
 
 
-def trace_multi(book, battle):
-    names, hits = battle.get("effectList"), battle.get("dmgHits")
-    if not names or not hits or not book.par:
-        return 0
-    rows_of = {}
-    keys_of = {}
-    for hit in hits:
-        if hit[2]:
-            keys_of.setdefault(hit[3], set()).add(hit[2])
-            keys_of.setdefault(str(hit[2]), set()).add(hit[2])
-    roles = {hit[2] for hit in hits if hit[2]}
-    for f, sid, key, buff, src, _fsid in battle.get("allyHist") or []:
-        for role in (roles if key == "team" else keys_of.get(key, ())):
-            rows_of.setdefault(role, {}).setdefault(buff, []).append([f, sid, src, False])
-    for table in rows_of.values():
-        for rows in table.values():
-            rows.sort(key=lambda r: r[1])
-    levels_cache, index, fixed = {}, {(r[0], r[1]): i for i, r in enumerate(names)}, 0
+class Tracer:
+    def __init__(self, book, known):
+        self.book, self.known = book, {int(k) for k in known}
+        self.rows, self.frames, self.levels, self.delays = {}, {}, {}, {}
 
-    def levels(role, node):
-        key = (role, node)
-        if key not in levels_cache:
-            levels_cache[key] = book.ancestor_levels(node, rows_of.get(role) or {})
-        return levels_cache[key]
+    def extend(self, known):
+        self.known |= {int(k) for k in known}
+        self.levels.clear()
 
-    def pick(role, node, at, fifo):
-        table = rows_of.get(role) or {}
-        for level in levels(role, node):
-            window = TRACE_WINDOW if fifo else TRACE_NEAR
-            rows = [r + [b] for b in level for r in table[b] if at - window <= r[0] <= at and not (fifo and r[3])]
-            if rows:
-                chosen = min(rows, key=lambda r: r[1]) if fifo else max(rows, key=lambda r: r[1])
-                if fifo:
-                    for r in table[chosen[4]]:
-                        if r[1] == chosen[1]:
-                            r[3] = True
-                return chosen
-        return None
-    spawned = {}
-    for hit in sorted(hits, key=lambda h: h[1]):
-        if hit[2] and book.kind_of(hit[5]) == "Bullet":
-            got = pick(hit[2], hit[5], hit[0], True)
-            if got:
-                spawned[hit[1]] = got
-    for hit in hits:
-        if not (0 <= hit[10] < len(names)) or names[hit[10]][3] != "multi":
-            continue
+    def add(self, row, roles):
+        f, sid, _key, buff, src, fsid = row
+        for role in (0, *roles):
+            frames = self.frames.setdefault((role, buff), [])
+            i = bisect.bisect_right(frames, f)
+            frames.insert(i, f)
+            self.rows.setdefault(role, {}).setdefault(buff, []).insert(i, (f, sid, src, fsid))
+
+    def add_card(self, frame, card, role):
+        self.add([frame, 0, "", card, 0, 0], [role])
+
+    def add_action(self, frame, action, role, card, normal):
+        self.add([frame, 0, "", action, card if card > 0 else ACT_NORMAL if normal else ACT_SKILL, 0], [role])
+
+    def level_list(self, node, itself):
+        key = (node, itself)
+        got = self.levels.get(key)
+        if got is None:
+            got = self.book.ancestor_levels(node, self.known)
+            if itself and node in self.known:
+                got = [{node}] + got
+            self.levels[key] = got
+        return got
+
+    def window(self, role, node, at, span, itself=False):
+        table = self.rows.get(role) or {}
+        for level in self.level_list(node, itself):
+            found = []
+            for b in level:
+                rows = table.get(b)
+                if rows:
+                    frames = self.frames[(role, b)]
+                    found += [(r, b) for r in rows[bisect.bisect_left(frames, at - span):bisect.bisect_right(frames, at)]]
+            if found:
+                return found
+        return []
+
+    def creator(self, node, at):
+        found = self.window(0, node, at, TRACE_WINDOW)
+        return max(found, key=lambda rb: rb[0][:2])[0][3] if found else None
+
+    def keep(self, role, cands, node):
+        if node == ACT_NORMAL or node == ACT_SKILL:
+            feats = (self.book.units.get(str(role)) or {}).get("f") or []
+            normal = node == ACT_NORMAL
+            return [c for c in cands if (feats[c][0] == "일반 공격") == normal and (normal or feats[c][0] != "카드")]
+        if node and node > 0 and node != role:
+            got = self.book.nodes(role).get(str(node)) or ()
+            return [c for c in cands if c in got]
+        return cands
+
+    def narrow(self, role, cands, row, buff):
+        for node in (buff, row[2]):
+            cands = self.keep(role, cands, node) or cands
+        return cands
+
+    def fits(self, role, cands, row, buff):
+        return all(self.keep(role, cands, node) for node in (buff, row[2]))
+
+    def resolve(self, hit):
         role = hit[2]
-        credit = ("own", hit[9]) if hit[9] > 0 else ("other", -hit[9]) if hit[9] < 0 else ("none", 0)
-        node_feats = book.nodes(role)
-        cands = book.candidates(role, hit[4], hit[5], hit[8], None if credit[0] == "none" else credit)
-        entry = spawned.get(hit[1])
-        if entry is None and book.kind_of(hit[5]) != "Bullet":
-            entry = pick(role, hit[5], hit[0], False)
-        for _ in range(8):
-            if entry is None or len(cands) <= 1:
-                break
-            f, _sid, src, _used, buff = entry
-            for node in (buff, src):
-                if node and node != role:
-                    cands = [c for c in cands if c in (node_feats.get(str(node)) or ())] or cands
-            node = src if src and src != role and str(src) in book.mod else buff
-            entry = pick(role, node, f, False) if len(cands) > 1 else None
-        if len(cands) > 1 and credit[0] == "none":
-            cands = [c for c in cands if c in book.candidates(role, hit[4], hit[5], hit[8], credit)] or cands
-        if len(cands) == 1:
-            name, kind = book.feature_name(role, cands[0])
-            i = index.get((role, name))
-            if i is None:
-                i = index[(role, name)] = len(names)
-                names.append([role, name, kind, "trace"])
-            hit[10] = i
-            fixed += 1
-    return fixed
+        cands = self.book.candidates(role, hit[4], hit[5], hit[8], None)
+        start = hit[5] if hit[5] and hit[5] > 0 and hit[5] != role else hit[4]
+        found = [rb for rb in self.window(role, start, hit[0], TRACE_WINDOW, True) if self.fits(role, cands, *rb)]
+        if not found and start != hit[4]:
+            start = hit[4]
+            found = [rb for rb in self.window(role, start, hit[0], TRACE_WINDOW) if self.fits(role, cands, *rb)]
+        hist = self.delays.setdefault((role, hit[4], start), collections.Counter())
+        hist.update(hit[0] - r[0] for r, _b in found)
+        at, step, sure = hit[0], 0, True
+        while found and len(cands) > 1 and step < 8:
+            groups = {}
+            for r, b in found:
+                groups.setdefault(tuple(self.narrow(role, cands, r, b)), []).append((r, b))
+            acting = all(self.book.kind_of(b) == "UnitAction" for _r, b in found) and (step or self.book.kind_of(start) != "Bullet")
+            if len(groups) > 1 and step == 0 and not acting:
+                row, buff = max(found, key=lambda rb: (hist[at - rb[0][0]], rb[0][:2]))
+                chosen = tuple(self.narrow(role, cands, row, buff))
+                best = hist[at - row[0]]
+                rival = max(hist[at - r[0]] for g, rows in groups.items() if g != chosen for r, _b in rows)
+                sure = sure and best >= 3 and best >= 2 * rival
+            else:
+                row, buff = max(found, key=lambda rb: rb[0][:2])
+                sure = sure and (len(groups) == 1 or acting)
+            cands = self.narrow(role, cands, row, buff)
+            src = row[2]
+            node, itself = (src, True) if src and src > 0 and src != role and str(src) in self.book.mod else (buff, False)
+            at, step = row[0], step + 1
+            found = [rb for rb in self.window(role, node, at, TRACE_NEAR, itself) if self.fits(role, cands, *rb)]
+        return cands, sure
 
 
 def read_card_prefs():
@@ -2084,9 +2123,15 @@ class Meter:
         self.tick_card_deltas = []
         self.credit_hits = collections.deque()
         self.credit_cards = collections.deque()
+        self.unmatched = collections.deque()
         self.credit_stats = {"matched": 0, "cardsUnmatched": 0, "ambiguous": 0}
         self.effect_index = {}
         self.known_nodes = (None, set())
+        self.frame_gaps = collections.deque(maxlen=FRAME_GAP_TICKS)
+        self.frame_gap = None
+        self.hit_stacks = {}
+        self.tracer = None
+        self.prior = {}
         self.log_bucket = {}
 
     def _load_history(self):
@@ -2439,9 +2484,15 @@ class Meter:
             known = set()
             for role in roles:
                 known.update(self.effects.damage_ancestors(role))
+                known.update((self.effects.units.get(str(role)) or {}).get("c") or ())
+                known.update(k for k in self.effects.nodes(role) if self.effects.kind_of(k) == "UnitAction")
             self.known_nodes = (roles, known)
+            if self.tracer is None:
+                self.tracer = Tracer(self.effects, known)
+            else:
+                self.tracer.extend(known)
         known = self.known_nodes[1]
-        hits = []
+        reads = []
         for unit in units:
             head = reader.history_head(unit["buff"])
             if head is None:
@@ -2456,21 +2507,36 @@ class Meter:
             if entries is None:
                 continue
             new = sorted(e for e in entries if e[0] > last_sid)
+            if last_sid and len(new) >= capacity:
+                self.hist_overflow += 1
+            reads.append((unit, ally, new, [queue, ptr, length, new[-1][0] if new else last_sid]))
+        latest = max((e[1] for _u, _a, new, _s in reads for e in new), default=None)
+        if latest is not None:
+            self.frame_gaps.append(latest - frame)
+        if not self.frame_gaps:
+            return
+        gap = max(collections.Counter(self.frame_gaps).most_common(), key=lambda kv: (kv[1], kv[0]))[0]
+        self.frame_gap = gap
+        hits = []
+        for unit, ally, new, state in sorted(reads, key=lambda r: not r[1]):
             try:
                 if ally:
-                    rows = [[f, sid, unit["key"], buff_id, source, from_sid] for sid, f, buff_id, source, from_sid, _b, _a in new if str(buff_id) in known]
+                    rows = [[f - gap, sid, unit["key"], buff_id, source, from_sid] for sid, f, buff_id, source, from_sid, _b, _a in new if str(buff_id) in known]
                     got = []
                 else:
-                    rows, got = [], self._hits_of(unit, new, by_sid, by_ptr, roles)
+                    rows, got = [], self._hits_of(unit, new, by_sid, by_ptr, roles, gap)
             except TRANSIENT:
                 self.poll_errors += 1
                 continue
-            if last_sid and len(new) >= capacity:
-                self.hist_overflow += 1
-            self.hist_state[unit["key"]] = [queue, ptr, length, new[-1][0] if new else last_sid]
+            self.hist_state[unit["key"]] = state
             self.history_ok = True
             cur["allyHist"].extend(rows)
+            if rows:
+                owner = [r for r in (roles if unit["key"] == "team" else [self._role_of(unit, by_ptr, roles)[0]]) if r]
+                for row in rows:
+                    self.tracer.add(row, owner)
             hits += got
+        hits.sort(key=lambda h: h[1])
         if hits or self.tick_card_deltas:
             self._attribute(hits, frame, snap)
 
@@ -2487,14 +2553,17 @@ class Meter:
             unit = by_ptr.get(unit.get("owner"))
         return 0, who, card
 
-    def _hits_of(self, target, entries, by_sid, by_ptr, roles):
-        rows, stack = [], []
+    def _hits_of(self, target, entries, by_sid, by_ptr, roles, gap):
+        rows = []
+        stack = self.hit_stacks.setdefault(target["key"], [])
         for sid, f, buff_id, source, from_sid, before, after in entries:
+            if stack and stack[-1][2] != f:
+                stack.clear()
             if after > before:
                 stack.clear()
                 continue
             inner = 0
-            while stack and stack[-1][2] == f and stack[-1][1] >= after and stack[-1][0] <= before:
+            while stack and stack[-1][1] >= after and stack[-1][0] <= before:
                 b0, a0, _f0 = stack.pop()
                 inner += b0 - a0
             stack.append((before, after, f))
@@ -2503,9 +2572,25 @@ class Meter:
                 continue
             attacker = by_sid.get(from_sid)
             role, who, summon_card = self._role_of(attacker, by_ptr, roles)
+            if not role:
+                role = self._owner_by_effect(buff_id, source, f - gap, by_sid, by_ptr, roles)
             dmg = own // 10000 if own % 10000 == 0 else round(own / 10000)
-            rows.append([f, sid, role, attacker["key"] if attacker else "", buff_id, source, dmg, target["key"], who, None, -1, summon_card])
+            rows.append([f - gap, sid, role, attacker["key"] if attacker else "", buff_id, source, dmg, target["key"], who, None, -1, summon_card, from_sid])
         return rows
+
+    def _owner_by_effect(self, buff_id, source, at, by_sid, by_ptr, roles):
+        owners = list(roles)
+        for node in (source, buff_id):
+            if node and node > 0:
+                got = [r for r in owners if str(node) in self.effects.nodes(r)]
+                if len(got) == 1:
+                    return got[0]
+                owners = got or owners
+        if self.tracer is None:
+            return 0
+        unit = by_sid.get(self.tracer.creator(buff_id, at))
+        role = self._role_of(unit, by_ptr, roles)[0] if unit else 0
+        return role if role in owners else 0
 
     def _attribute(self, hits, frame, snap):
         cur = self.current
@@ -2547,14 +2632,18 @@ class Meter:
             self.credit_stats["matched"] += 1
         horizon = None if final else frame - CREDIT_FRAMES
         while self.credit_cards and (horizon is None or self.credit_cards[0][0] < horizon):
-            self.credit_cards.popleft()
+            self.unmatched.append(self.credit_cards.popleft()[0])
             self.credit_stats["cardsUnmatched"] += 1
+        while self.unmatched and horizon is not None and self.unmatched[0] < horizon - CREDIT_FRAMES * 2:
+            self.unmatched.popleft()
         while self.credit_hits and (horizon is None or self.credit_hits[0][0] < horizon):
             hit = self.credit_hits.popleft()
             if hit[9] is None:
-                hit[9] = 0
+                doubt = any(hit[0] <= f <= hit[0] + CREDIT_FRAMES for f in self.unmatched) or any(hit[0] <= c[0] <= hit[0] + CREDIT_FRAMES for c in self.credit_cards)
+                if not doubt:
+                    hit[9] = 0
                 if hit[10] < 0:
-                    self._label(hit, ("none", 0))
+                    self._label(hit, None if doubt else ("none", 0))
             elif hit[10] < 0:
                 self._label(hit, None)
 
@@ -2596,17 +2685,10 @@ class Meter:
 
     def _label(self, hit, credit):
         cur = self.current
-        role, buff_id, source, dmg, who = hit[2], hit[4], hit[5], hit[6], hit[8]
+        role, dmg = hit[2], hit[6]
         role_row = cur["roles"].get(str(role)) or {}
-        team = {int(k): v.get("name", "") for k, v in cur["roles"].items() if str(k).isdigit()}
-        summon_card = hit[11] if len(hit) > 11 else 0
-        name, kind, how = self.effects.label(role, role_row.get("name", ""), buff_id, source, who, credit, team, summon_card) if role else ("때린 유닛 미확인", "기타", "data")
-        key = (role, name)
-        index = self.effect_index.get(key)
-        if index is None:
-            index = self.effect_index[key] = len(cur["effectList"])
-            cur["effectList"].append([role, name, kind, how])
-        hit[10] = index
+        name, kind, how = self._name_hit(hit, credit)
+        hit[10] = self._effect_entry(role, name, kind, how)
         t_frame = hit[0]
         label = f"{role_row.get('name', '?')} · {name}"
         bucket = self.log_bucket.get((t_frame, label))
@@ -2617,6 +2699,67 @@ class Meter:
                 self.log_bucket.clear()
         bucket[2] += dmg
 
+    def _name_hit(self, hit, credit):
+        name, kind, how, index = self._effect_name(self.current, hit, None)
+        role = hit[2]
+        if how == "multi":
+            if self.tracer is not None:
+                cands, sure = self.tracer.resolve(hit)
+            else:
+                cands, sure = self.effects.candidates(role, hit[4], hit[5], hit[8], None), False
+            if len(cands) > 1 and credit:
+                cands = self.effects.by_credit(role, cands, hit[4], credit, strict=True)
+            how = "trace" if sure and len(cands) == 1 else "est"
+            prior = self.prior.get((role, hit[4], hit[5])) or {}
+            index = max(enumerate(cands), key=lambda ic: (prior.get(ic[1], 0), -ic[0]))[1]
+            name, kind = self.effects.feature_label(role, index, hit[11])
+        elif index is None and credit and credit[0] == "own" and role:
+            got = self._effect_name(self.current, hit, credit)
+            if got[3] is not None:
+                name, kind, how, index = got
+        if index is not None and how != "est" and self._needs_credit(hit):
+            self.prior.setdefault((role, hit[4], hit[5]), collections.Counter())[index] += 1
+        return name, kind, how
+
+    def _effect_entry(self, role, name, kind, how):
+        key = (role, name, how)
+        index = self.effect_index.get(key)
+        if index is None:
+            index = self.effect_index[key] = len(self.current["effectList"])
+            self.current["effectList"].append([role, name, kind, how])
+        return index
+
+    def _final_trace(self, battle):
+        names, fixed = battle["effectList"], 0
+        for hit in battle["dmgHits"]:
+            if hit[2] and 0 <= hit[10] < len(names) and names[hit[10]][3] == "est":
+                mark = hit[9]
+                credit = None if mark is None else ("none", 0) if mark == 0 else ("own", mark) if mark > 0 else ("other", -mark)
+                name, kind, how = self._name_hit(hit, credit)
+                hit[10] = self._effect_entry(hit[2], name, kind, how)
+                fixed += how == "trace"
+        return fixed
+
+    def _effect_name(self, battle, hit, credit):
+        role, buff_id, source, who = hit[2], hit[4], hit[5], hit[8]
+        roles = battle.get("roles") or {}
+        team = {int(k): v.get("name", "") for k, v in roles.items() if str(k).isdigit()}
+        summon_card = hit[11] if len(hit) > 11 else 0
+        summons = (self.effects.units.get(str(role)) or {}).get("s") or {}
+        index = None
+        if role and who and str(who) not in summons and str(buff_id) not in self.effects.kw:
+            unit = (battle.get("units") or {}).get(hit[3]) or {}
+            name, kind, how = f"{unit.get('name') or who} (소환물)", "소환물", "exact"
+        elif role or str(buff_id) in self.effects.kw:
+            name, kind, how, index = self.effects.label(role, (roles.get(str(role)) or {}).get("name", ""), buff_id, source, who, credit, team, summon_card)
+        else:
+            name, kind, how = f"효과 {buff_id}", "기타", "data"
+        if kind == "기타":
+            record = self.names.records.get(str(buff_id)) or {}
+            if record.get("idCN"):
+                name = self.names.buff_label(record["idCN"], buff_id)
+        return name, kind, how, index
+
     def effects_view(self, battle):
         hits, names = battle.get("dmgHits"), battle.get("effectList")
         if not hits or names is None:
@@ -2624,28 +2767,85 @@ class Meter:
         out = {}
         for hit in hits:
             index = hit[10] if len(hit) > 10 else -1
-            role, name, kind, how = names[index] if 0 <= index < len(names) else (hit[2], "판별 중", "기타", "multi")
-            row = out.setdefault(str(role), {}).setdefault(name, {"name": name, "kind": kind, "how": how, "value": 0, "hits": 0})
+            if 0 <= index < len(names):
+                role, name, kind, how = names[index]
+            elif battle.get("live"):
+                continue
+            else:
+                name, kind, how, _index = self._effect_name(battle, hit, None)
+                role = hit[2]
+            row = out.setdefault(str(role), {}).setdefault(name, {"name": name, "kind": kind, "how": how, "value": 0, "hits": 0, "est": 0})
             row["value"] += hit[6]
             row["hits"] += 1
+            if how == "est":
+                row["est"] += hit[6]
         return {role: sorted(rows.values(), key=lambda r: -r["value"]) for role, rows in out.items()}
 
+    def _settle_owners(self, battle):
+        hits = battle.get("dmgHits") or []
+        unknown = [h for h in hits if not h[2]]
+        if not unknown:
+            return 0
+        totals = collections.Counter()
+        for h in hits:
+            if h[2]:
+                totals[h[2]] += h[6]
+        need = {int(k): r.get("damage", 0) - totals.get(int(k), 0) for k, r in battle["roles"].items() if str(k).isdigit()}
+        need = {r: v for r, v in need.items() if v > 0}
+        groups = collections.defaultdict(list)
+        for h in unknown:
+            groups[(h[4], h[5], h[3], h[12] if len(h) > 12 else 0)].append(h)
+        keys = sorted(groups, key=lambda k: -sum(h[6] for h in groups[k]))
+        sums = [sum(h[6] for h in groups[k]) for k in keys]
+        if not need or sum(sums) != sum(need.values()):
+            return 0
+        roles = sorted(need, key=lambda r: -need[r])
+        found, nodes, pick = [], [0], {}
+
+        def walk(i, left):
+            if nodes[0] > CREDIT_NODES or len(found) > 1:
+                return
+            nodes[0] += 1
+            if i == len(keys):
+                if all(v == 0 for v in left.values()):
+                    found.append(dict(pick))
+                return
+            for r in roles:
+                if left[r] >= sums[i]:
+                    left[r] -= sums[i]
+                    pick[keys[i]] = r
+                    walk(i + 1, left)
+                    left[r] += sums[i]
+                    del pick[keys[i]]
+        walk(0, dict(need))
+        if len(found) != 1:
+            return 0
+        for key, role in found[0].items():
+            for h in groups[key]:
+                h[2] = role
+                name, kind, how = self._name_hit(h, None)
+                h[10] = self._effect_entry(role, name, kind, how)
+        return len(unknown)
+
     def _hit_check(self, battle):
-        totals = {}
-        unknown = 0
+        totals, by_how, unknown = {}, collections.Counter(), 0
+        names = battle.get("effectList") or []
         for hit in battle.get("dmgHits") or []:
             if hit[2]:
                 totals[str(hit[2])] = totals.get(str(hit[2]), 0) + hit[6]
             else:
                 unknown += hit[6]
+            if 0 <= hit[10] < len(names):
+                by_how[names[hit[10]][3]] += hit[6]
         roles = {key: [row.get("damage", 0), totals.get(key, 0)] for key, row in battle["roles"].items()}
-        multi = sum(1 for hit in battle.get("dmgHits") or [] if 0 <= hit[10] < len(battle["effectList"]) and battle["effectList"][hit[10]][3] == "multi")
         return {"hits": len(battle.get("dmgHits") or []), "byRole": roles, "unknownRoleDamage": unknown, "overflow": self.hist_overflow,
-                "multiHits": multi, "credit": dict(self.credit_stats), "historyRead": self.history_ok}
+                "byHow": dict(by_how), "credit": dict(self.credit_stats), "historyRead": self.history_ok}
 
     def apply_actions(self, ctx, frame):
         cur, reader, states = self.current, self.reader, self.action_state
-        for unit in self._live_units(ctx):
+        units = self._live_units(ctx)
+        roles = {int(k) for k in cur["roles"] if str(k).isdigit()}
+        for unit in units:
             if unit["key"] == "team":
                 continue
             act = reader.action_of(unit["action"])
@@ -2657,6 +2857,8 @@ class Meter:
             if state is None or state["ptr"] != unit["action"] or state["id"] != action_id or progress < state["progress"]:
                 row = [frame, unit["key"], action_id, card_id, int(normal) | int(leader) << 1, total, progress, frame, progress]
                 cur["actions"].append(row)
+                if self.tracer is not None and unit["id"] in roles and unit["team"] == ALLY_TEAM:
+                    self.tracer.add_action(frame, action_id, unit["id"], card_id, normal)
                 state = states[unit["key"]] = {"ptr": unit["action"], "id": action_id, "progress": progress, "row": row}
             elif progress != state["progress"]:
                 state["progress"] = progress
@@ -2753,6 +2955,8 @@ class Meter:
                 card["target"] = self.pending_ops.popleft()
             cur["cards"].append(card)
             self.card_count += 1
+            if owner and self.tracer is not None:
+                self.tracer.add_card(frame, int(card_id), int(owner))
             if not auto:
                 self.unpaid.append(card)
             if item["leader"] or item["shown"] >= 4:
@@ -2935,9 +3139,10 @@ class Meter:
             except TRANSIENT:
                 self.poll_errors += 1
             self._match_credits(cur["frame"], final=True)
-            traced = trace_multi(self.effects, cur)
+            settled = self._settle_owners(cur)
+            traced = self._final_trace(cur)
             cur["hitCheck"] = self._hit_check(cur)
-            cur["hitCheck"]["traced"] = traced
+            cur["hitCheck"].update(traced=traced, ownersSettled=settled, frameGap=self.frame_gap)
             cur["effects"] = self.effects_view(cur)
             cur["live"] = False
             cur["ended"] = time.time()
@@ -3187,7 +3392,7 @@ class Meter:
             if listing or not battle_id:
                 metas = ([battle_meta(self.current, "")] if self.current else []) + self.history
                 battles = [{k: v for k, v in m.items() if k != "path"} for m in metas]
-            error, battle = self.error, None
+            error, battle = self.error or ("" if self.effects.units else "효과 이름표를 읽지 못했습니다. 미터를 다시 켜 주세요."), None
             if body:
                 try:
                     battle = self._battle_view(body, unit)

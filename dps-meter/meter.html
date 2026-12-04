@@ -418,7 +418,8 @@ const skillLine = s => {
 const KIND_TEXT = { "카드": "카드", "일반 공격": "일반 공격", "돌파": "돌파 효과", "공명": "공명 효과", "패시브": "패시브",
   "소환물": "소환물", "장비": "장비", "키워드": "키워드 효과", "기타": "기타 효과" };
 const effectLine = (e, card) => {
-  const head = (KIND_TEXT[e.kind] || e.kind) + (e.how === "multi" ? " · 같은 피해를 내는 효과 여럿" : "");
+  const est = n0(e.est) > 0 && e.value > 0 ? ` · 추정 ${(e.est / e.value * 100).toFixed(e.est < e.value ? 1 : 0)}%` : "";
+  const head = (KIND_TEXT[e.kind] || e.kind) + (e.how === "multi" ? " · 같은 피해를 내는 효과 여럿" : "") + est;
   const hits = `타격 ${num(e.hits)} · 타격당 ${e.hits ? num(e.value / e.hits) : "-"}`;
   return card ? `${head} · ${hits} · 사용 ${n0(card.use)}` : `${head} · ${hits}`;
 };
@@ -490,8 +491,8 @@ function viewSkills({ b, skills, total, secs }) {
     flat.forEach(e => {
       const key = groupSame ? e.name : `${e.owner}\u0000${e.name}`;
       const g = merged.get(key);
-      if (g) { g.value += n0(e.value); g.hits += n0(e.hits); if (g.owner !== e.owner) g.owner = ""; }
-      else merged.set(key, { ...e, value: n0(e.value), hits: n0(e.hits) });
+      if (g) { g.value += n0(e.value); g.hits += n0(e.hits); g.est = n0(g.est) + n0(e.est); if (g.owner !== e.owner) g.owner = ""; }
+      else merged.set(key, { ...e, value: n0(e.value), hits: n0(e.hits), est: n0(e.est) });
     });
     items = [...merged.values()].sort((x, y) => y.value - x.value)
       .map(e => ({ name: e.name, value: e.value, detail: `${e.owner ? e.owner + " · " : ""}${effectLine(e, null)}` }));
