@@ -22,4 +22,4 @@
 ## 바이러스 검사
 
 - [VirusTotal 검사 결과](https://www.virustotal.com/gui/file/c993b8fdbbff7e7b61540d2bd41b492de2cf59c62219916c427379649f91df73?nocache=1)
-- zip 파일의 SHA-256: `60a9d4b827b5993c82eccff0dfd1686d1b3b1b089d5dde6875b5fecc54425d91`
+- zip 파일의 SHA-256: `c993b8fdbbff7e7b61540d2bd41b492de2cf59c62219916c427379649f91df73`
